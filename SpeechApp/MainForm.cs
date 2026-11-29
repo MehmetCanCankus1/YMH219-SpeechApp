@@ -30,6 +30,10 @@ public class MainForm : Form
     private readonly Button sttClearButton;
     private readonly Label sttStatusLabel;
 
+    // Alttaki genel durum çubuğu
+    private readonly ToolStripStatusLabel activityLabel; // Okunuyor / Dinleniyor / Hazır
+    private readonly ToolStripStatusLabel messageLabel;  // Son bilgi mesajı
+
     // ComboBox'ta görünen ses öğesi: ekranda "Ad (dil)", seçince Ad kullanılır
     private sealed record VoiceItem(string Name, string Culture)
     {
@@ -67,8 +71,9 @@ public class MainForm : Form
         pauseButton = MakeButton("Duraklat");
         stopButton = MakeButton("Durdur");
         clearButton = MakeButton("Temizle");
+        var ttsSaveButton = MakeButton("Kaydet");
         ttsStatusLabel = new Label { AutoSize = true, Margin = new Padding(16, 9, 3, 3), Font = new Font(Font, FontStyle.Bold) };
-        buttonRow.Controls.AddRange(new Control[] { speakButton, pauseButton, stopButton, clearButton, ttsStatusLabel });
+        buttonRow.Controls.AddRange(new Control[] { speakButton, pauseButton, stopButton, clearButton, ttsSaveButton, ttsStatusLabel });
 
         // Okunacak metin
         ttsTextBox = new RichTextBox
@@ -90,8 +95,9 @@ public class MainForm : Form
         listenStartButton = new Button { Text = "Dinlemeyi Başlat", Size = new Size(130, 30) };
         listenStopButton = new Button { Text = "Durdur", Size = new Size(90, 30) };
         sttClearButton = new Button { Text = "Temizle", Size = new Size(90, 30) };
+        var sttSaveButton = new Button { Text = "Kaydet", Size = new Size(90, 30) };
         sttStatusLabel = new Label { AutoSize = true, Margin = new Padding(16, 9, 3, 3), Font = new Font(Font, FontStyle.Bold) };
-        sttButtonRow.Controls.AddRange(new Control[] { listenStartButton, listenStopButton, sttClearButton, sttStatusLabel });
+        sttButtonRow.Controls.AddRange(new Control[] { listenStartButton, listenStopButton, sttClearButton, sttSaveButton, sttStatusLabel });
 
         // Tanınan metinler (yalnızca okunur, zaman damgalı satırlar)
         sttTextBox = new TextBox
@@ -113,7 +119,25 @@ public class MainForm : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
         layout.Controls.Add(ttsGroup, 0, 0);
         layout.Controls.Add(sttGroup, 0, 1);
+
+        // Genel durum çubuğu: solda renkli etkinlik, sağda son mesaj
+        var statusStrip = new StatusStrip();
+        activityLabel = new ToolStripStatusLabel
+        {
+            AutoSize = false,
+            Width = 160,
+            ForeColor = Color.White,
+            Font = new Font(Font, FontStyle.Bold)
+        };
+        messageLabel = new ToolStripStatusLabel { Spring = true, TextAlign = ContentAlignment.MiddleLeft };
+        statusStrip.Items.Add(activityLabel);
+        statusStrip.Items.Add(messageLabel);
+
         Controls.Add(layout);
+        Controls.Add(statusStrip); // Bottom: Fill'den sonra eklenir
+
+        ttsSaveButton.Click += (_, _) => SaveTextToFile(ttsTextBox.Text, "OkunacakMetin");
+        sttSaveButton.Click += (_, _) => SaveTextToFile(sttTextBox.Text, "TaninanMetin");
 
         listenStartButton.Click += (_, _) => StartListening();
         listenStopButton.Click += (_, _) => stt?.Stop();
@@ -149,6 +173,7 @@ public class MainForm : Form
         ApplyVolume();
         UpdateTtsState("Hazır");
         UpdateSttState("Hazır");
+        messageLabel.Text = "Metni okutmak için Oku'ya, konuşmayı yazıya çevirmek için Dinlemeyi Başlat'a basın.";
     }
 
     // ---------- Yardımcılar ----------
@@ -301,6 +326,9 @@ public class MainForm : Form
         pauseButton.Enabled = active;
         stopButton.Enabled = active;
         pauseButton.Text = tts != null && tts.IsPaused ? "Devam" : "Duraklat";
+
+        UpdateActivity();
+        messageLabel.Text = $"Sesli okuma: {status}";
     }
 
     // ---------- STT işlemleri ----------
@@ -377,6 +405,64 @@ public class MainForm : Form
         bool listening = stt != null && stt.IsListening;
         listenStartButton.Enabled = !listening;
         listenStopButton.Enabled = listening;
+
+        UpdateActivity();
+        messageLabel.Text = $"Konuşma tanıma: {status}";
+    }
+
+    // ---------- Genel durum ve dosyaya kaydetme ----------
+
+    // Hangi işlemin aktif olduğunu renkli olarak göster
+    private void UpdateActivity()
+    {
+        bool speaking = tts != null && tts.IsBusy;
+        bool paused = tts != null && tts.IsPaused;
+        bool listening = stt != null && stt.IsListening;
+
+        (string text, Color color) = (speaking, listening) switch
+        {
+            (true, true) => ("● Okunuyor + Dinleniyor", Color.DarkOrange),
+            (true, false) => (paused ? "● Duraklatıldı" : "● Okunuyor", paused ? Color.Goldenrod : Color.RoyalBlue),
+            (false, true) => ("● Dinleniyor", Color.Firebrick),
+            _ => ("● Hazır", Color.ForestGreen)
+        };
+        activityLabel.Text = text;
+        activityLabel.BackColor = color;
+    }
+
+    // Metni kullanıcının seçtiği .txt dosyasına kaydet
+    private void SaveTextToFile(string text, string defaultName)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+        {
+            MessageBox.Show(this, "Kaydedilecek metin yok.", "Bilgi", MessageBoxButtons.OK, MessageBoxIcon.Information);
+            return;
+        }
+
+        using var dialog = new SaveFileDialog
+        {
+            Title = "Metni Kaydet",
+            Filter = "Metin dosyası (*.txt)|*.txt",
+            DefaultExt = "txt",
+            FileName = $"{defaultName}_{DateTime.Now:yyyyMMdd_HHmmss}.txt"
+        };
+        if (dialog.ShowDialog(this) != DialogResult.OK)
+        {
+            return; // Kullanıcı iptal etti
+        }
+
+        try
+        {
+            // UTF-8 (BOM'lu): Not Defteri Türkçe karakterleri doğru göstersin
+            using var writer = new StreamWriter(dialog.FileName, append: false, new System.Text.UTF8Encoding(true));
+            writer.Write(text);
+            messageLabel.Text = $"Kaydedildi: {dialog.FileName}";
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            MessageBox.Show(this, $"Dosya kaydedilemedi:\n{ex.Message}", "Kaydedilemedi",
+                MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
     }
 
     // Pencere kapanırken ses ve tanıma motorlarını serbest bırak
