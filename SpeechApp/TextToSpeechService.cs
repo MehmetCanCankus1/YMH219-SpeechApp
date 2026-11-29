@@ -9,6 +9,7 @@ namespace SpeechApp;
 public sealed class TextToSpeechService : IDisposable
 {
     private readonly SpeechSynthesizer synthesizer;
+    private Prompt? currentPrompt; // Şu an okunan metin (yoksa null)
     private bool disposed;
 
     // Okuma bittiğinde (ya da durdurulduğunda) tetiklenir; true = durduruldu
@@ -18,12 +19,26 @@ public sealed class TextToSpeechService : IDisposable
     {
         synthesizer = new SpeechSynthesizer();
         synthesizer.SetOutputToDefaultAudioDevice(); // Varsayılan hoparlör
-        synthesizer.SpeakCompleted += (_, e) => SpeakCompleted?.Invoke(e.Cancelled);
+        synthesizer.SpeakCompleted += OnSynthesizerSpeakCompleted;
     }
 
-    // Şu an okunuyor mu / duraklatıldı mı?
-    public bool IsSpeaking => synthesizer.State == SynthesizerState.Speaking;
+    // Okuma sürüyor mu (duraklatılmış olsa bile)? Motorun durumu gecikmeli
+    // güncellenebildiği için kendi takip ettiğimiz prompt'a bakılır.
+    public bool IsBusy => currentPrompt != null;
+
+    // Okuma duraklatıldı mı?
     public bool IsPaused => synthesizer.State == SynthesizerState.Paused;
+
+    // Yalnızca güncel okumanın bitişini bildir; iptal edilen eski okumalar yok sayılır
+    private void OnSynthesizerSpeakCompleted(object? sender, SpeakCompletedEventArgs e)
+    {
+        if (e.Prompt != currentPrompt)
+        {
+            return;
+        }
+        currentPrompt = null;
+        SpeakCompleted?.Invoke(e.Cancelled);
+    }
 
     // Okuma hızı: -10 (en yavaş) ile 10 (en hızlı) arası
     public int Rate
@@ -66,13 +81,13 @@ public sealed class TextToSpeechService : IDisposable
         }
 
         Stop();
-        synthesizer.SpeakAsync(text);
+        currentPrompt = synthesizer.SpeakAsync(text);
     }
 
     // Okumayı duraklat
     public void Pause()
     {
-        if (IsSpeaking)
+        if (IsBusy && !IsPaused)
         {
             synthesizer.Pause();
         }
