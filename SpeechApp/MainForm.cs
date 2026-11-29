@@ -1,7 +1,7 @@
 namespace SpeechApp;
 
 /// <summary>
-/// Ana pencere: metni sesli okuma (TTS) bölümü.
+/// Ana pencere: üstte metni sesli okuma (TTS), altta konuşmayı metne çevirme (STT) bölümü.
 /// </summary>
 public class MainForm : Form
 {
@@ -20,6 +20,16 @@ public class MainForm : Form
     private readonly Button clearButton;
     private readonly Label ttsStatusLabel;
 
+    // STT: ilk "Dinlemeyi Başlat"ta oluşturulur (motor yoksa uygulama yine de açılsın)
+    private SpeechToTextService? stt;
+
+    // STT arayüz elemanları
+    private readonly TextBox sttTextBox;
+    private readonly Button listenStartButton;
+    private readonly Button listenStopButton;
+    private readonly Button sttClearButton;
+    private readonly Label sttStatusLabel;
+
     // ComboBox'ta görünen ses öğesi: ekranda "Ad (dil)", seçince Ad kullanılır
     private sealed record VoiceItem(string Name, string Culture)
     {
@@ -30,8 +40,8 @@ public class MainForm : Form
     {
         // Pencere ayarları
         Text = "Speech App - YMH219";
-        ClientSize = new Size(900, 600);
-        MinimumSize = new Size(760, 480);
+        ClientSize = new Size(900, 720);
+        MinimumSize = new Size(820, 600);
         StartPosition = FormStartPosition.CenterScreen;
 
         // ---------- TTS bölümü ----------
@@ -72,7 +82,42 @@ public class MainForm : Form
         ttsGroup.Controls.Add(ttsTextBox);
         ttsGroup.Controls.Add(buttonRow);
         ttsGroup.Controls.Add(settingsRow);
-        Controls.Add(ttsGroup);
+
+        // ---------- STT bölümü ----------
+        var sttGroup = new GroupBox { Text = "Konuşmayı Metne Çevir (Speech-to-Text)", Dock = DockStyle.Fill, Padding = new Padding(10) };
+
+        var sttButtonRow = new FlowLayoutPanel { Dock = DockStyle.Top, Height = 40, WrapContents = false };
+        listenStartButton = new Button { Text = "Dinlemeyi Başlat", Size = new Size(130, 30) };
+        listenStopButton = new Button { Text = "Durdur", Size = new Size(90, 30) };
+        sttClearButton = new Button { Text = "Temizle", Size = new Size(90, 30) };
+        sttStatusLabel = new Label { AutoSize = true, Margin = new Padding(16, 9, 3, 3), Font = new Font(Font, FontStyle.Bold) };
+        sttButtonRow.Controls.AddRange(new Control[] { listenStartButton, listenStopButton, sttClearButton, sttStatusLabel });
+
+        // Tanınan metinler (yalnızca okunur, zaman damgalı satırlar)
+        sttTextBox = new TextBox
+        {
+            Dock = DockStyle.Fill,
+            Multiline = true,
+            ReadOnly = true,
+            ScrollBars = ScrollBars.Vertical,
+            Font = new Font(Font.FontFamily, 11),
+            BackColor = SystemColors.Window
+        };
+
+        sttGroup.Controls.Add(sttTextBox);
+        sttGroup.Controls.Add(sttButtonRow);
+
+        // İki bölümü alt alta yerleştir: TTS %55, STT %45
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 2 };
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 55));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent, 45));
+        layout.Controls.Add(ttsGroup, 0, 0);
+        layout.Controls.Add(sttGroup, 0, 1);
+        Controls.Add(layout);
+
+        listenStartButton.Click += (_, _) => StartListening();
+        listenStopButton.Click += (_, _) => stt?.Stop();
+        sttClearButton.Click += (_, _) => sttTextBox.Clear();
 
         // Olaylar
         speakButton.Click += (_, _) => Speak();
@@ -103,6 +148,7 @@ public class MainForm : Form
         ApplyRate();
         ApplyVolume();
         UpdateTtsState("Hazır");
+        UpdateSttState("Hazır");
     }
 
     // ---------- Yardımcılar ----------
@@ -257,9 +303,86 @@ public class MainForm : Form
         pauseButton.Text = tts != null && tts.IsPaused ? "Devam" : "Duraklat";
     }
 
-    // Pencere kapanırken ses motorunu serbest bırak
+    // ---------- STT işlemleri ----------
+
+    // Dinlemeyi Başlat butonu: motoru (gerekirse) hazırla, sonra mikrofonu aç
+    private void StartListening()
+    {
+        // 1) Tanıma motoru: ilk seferde oluşturulur
+        if (stt == null)
+        {
+            try
+            {
+                stt = new SpeechToTextService();
+                stt.TextRecognized += (text, confidence) => RunOnUi(() => AppendRecognized(text, confidence));
+                stt.ListeningStopped += error => RunOnUi(() => OnListeningStopped(error));
+            }
+            catch (Exception ex) when (ex is InvalidOperationException or PlatformNotSupportedException
+                                           or System.Runtime.InteropServices.COMException)
+            {
+                UpdateSttState("Tanıma motoru bulunamadı");
+                ShowSttError("Konuşma tanıma motoru başlatılamadı.", ex);
+                return;
+            }
+        }
+
+        // 2) Mikrofon: yoksa ya da izin verilmemişse SetInputToDefaultAudioDevice hata verir
+        try
+        {
+            stt.Start();
+            UpdateSttState($"Dinleniyor... (dil: {stt.RecognizerCulture})");
+        }
+        catch (Exception ex) when (ex is InvalidOperationException or UnauthorizedAccessException
+                                       or System.Runtime.InteropServices.COMException)
+        {
+            UpdateSttState("Mikrofon kullanılamıyor");
+            ShowSttError(
+                "Mikrofon bulunamadı ya da kullanılamıyor.\n" +
+                "Bir mikrofonun bağlı olduğunu ve Windows Ayarlar > Gizlilik > Mikrofon " +
+                "bölümünde masaüstü uygulamalarına izin verildiğini kontrol edin.", ex);
+        }
+    }
+
+    // Tanınan metni saatle birlikte yeni satır olarak ekle
+    private void AppendRecognized(string text, float confidence)
+    {
+        sttTextBox.AppendText($"[{DateTime.Now:HH:mm:ss}] {text}  (güven: %{confidence * 100:0}){Environment.NewLine}");
+    }
+
+    // Dinleme bittiğinde (Durdur'a basıldı ya da hata oluştu)
+    private void OnListeningStopped(Exception? error)
+    {
+        if (error != null)
+        {
+            UpdateSttState("Dinleme bir hata ile durdu");
+            ShowSttError("Dinleme sırasında bir hata oluştu.", error);
+        }
+        else
+        {
+            UpdateSttState("Dinleme durduruldu");
+        }
+    }
+
+    // STT hata mesajı: anlaşılır açıklama + teknik ayrıntı
+    private void ShowSttError(string message, Exception ex)
+    {
+        MessageBox.Show(this, $"{message}\n\nAyrıntı: {ex.Message}", "Speech-to-Text",
+            MessageBoxButtons.OK, MessageBoxIcon.Warning);
+    }
+
+    // STT durum yazısını ve butonları güncelle
+    private void UpdateSttState(string status)
+    {
+        sttStatusLabel.Text = status;
+        bool listening = stt != null && stt.IsListening;
+        listenStartButton.Enabled = !listening;
+        listenStopButton.Enabled = listening;
+    }
+
+    // Pencere kapanırken ses ve tanıma motorlarını serbest bırak
     protected override void OnFormClosed(FormClosedEventArgs e)
     {
+        stt?.Dispose();
         tts?.Dispose();
         base.OnFormClosed(e);
     }
